@@ -237,7 +237,7 @@ describe("listConnections", () => {
         ]),
     });
     try {
-      const client = new HoopApiClient(`http://127.0.0.1:${server.port}`, "token", () => {});
+      const client = new HoopApiClient(`http://127.0.0.1:${server.port}`, "token", async () => {});
       const names = (await client.listConnections()).map((c) => c.name);
       expect(names).toEqual(["pg", "aws-pg"]);
     } finally {
