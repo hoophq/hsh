@@ -1,4 +1,4 @@
-import { isAuthenticated, getToken, clearToken } from "./store.ts";
+import { getToken, clearToken } from "./store.ts";
 import { clearAllCachedCredentials } from "./sessions.ts";
 import { performOAuthLogin } from "./oauth.ts";
 import { performLocalAuthLogin, reportSetupRequired } from "./local.ts";
@@ -47,11 +47,13 @@ export async function ensureAuthenticated(): Promise<string> {
     process.exit(1);
   }
 
-  if (await isAuthenticated()) {
-    return (await getToken())!;
+  // One lookup: a second read could time out or race a logout and hand
+  // the caller null after the check passed.
+  const token = await getToken();
+  if (token === null) {
+    throw new AuthRequiredError();
   }
-
-  throw new AuthRequiredError();
+  return token;
 }
 
 /**
