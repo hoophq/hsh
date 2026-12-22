@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { setTimeout as sleep } from "timers/promises";
+import { runTool } from "../src/keychain/exec.ts";
 import { spawnSync } from "child_process";
 import { FileKeychain } from "../src/keychain/file.ts";
 import { LinuxKeychain } from "../src/keychain/linux.ts";
@@ -172,6 +172,39 @@ describe("native token size limits", () => {
 
   test("macOS refuses a command security -i would split", async () => {
     await expect(new MacOSKeychain("hsh-test", "token").set("a".repeat(4096))).rejects.toThrow(/too large/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runTool — keychain helpers run without blocking the event loop
+// ---------------------------------------------------------------------------
+
+describe("runTool", () => {
+  test("the event loop keeps running while a helper waits", async () => {
+    // The helper exits only after this test creates the flag file, which
+    // it can do only if the event loop is free while the helper runs.
+    const flag = join(tmpHome, "flag");
+    const pending = runTool("sh", ["-c", 'while [ ! -e "$0" ]; do sleep 0.01; done; cat', flag], {
+      input: "piped",
+      timeoutMs: 5000,
+    });
+    writeFileSync(flag, "");
+    const result = await pending;
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("piped");
+  });
+
+  test("a helper past its timeout is killed and reported", async () => {
+    // Exercises the real timeout timer: a short one keeps the test fast.
+    const result = await runTool("sleep", ["10"], { timeoutMs: 50 });
+    expect(result.error?.message).toMatch(/timed out/);
+  });
+
+  test("a missing helper is reported, not thrown", async () => {
+    const result = await runTool("hsh-no-such-helper", [], { timeoutMs: 5000 });
+    expect(result.error).toBeDefined();
+    expect(result.status).toBeNull();
   });
 });
 
@@ -362,21 +395,28 @@ describe("auth/store via FileKeychain", () => {
 
 const inAnHour = () => new Date(Date.now() + 3600_000).toISOString();
 
+/** Resolves after pending I/O callbacks and microtasks have run. */
+function nextMacrotask(): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setImmediate(resolve);
+  return promise;
+}
+
 /** In-memory backend standing in for a native keychain. */
 class MemoryKeychain implements KeychainBackend {
   readonly name = "memory";
   value: string | null = null;
   failDelete = false;
   failSet = false;
-  /** Values whose set() stores at once but resolves only after 50 ms. */
-  slow = new Set<string>();
+  /** set(value) stores at once but resolves only when this promise does. */
+  hold = new Map<string, Promise<void>>();
 
   constructor(readonly id: KeychainBackendId = "libsecret") {}
 
   async set(value: string): Promise<void> {
     if (this.failSet) throw new Error("keyring locked");
     this.value = value;
-    if (this.slow.has(value)) await sleep(50);
+    await this.hold.get(value);
   }
 
   async get(): Promise<string | null> {
@@ -455,7 +495,8 @@ describe("clearToken failures", () => {
 describe("session lock", () => {
   test("concurrent saves leave a token beside its own expiry", async () => {
     const native = new MemoryKeychain();
-    native.slow.add("first.tok");
+    const firstWrite = Promise.withResolvers<void>();
+    native.hold.set("first.tok", firstWrite.promise);
     _setKeychainForTests(native);
     const expiry: Record<string, string> = {
       "first.tok": new Date(Date.now() + 3600_000).toISOString(),
@@ -464,10 +505,13 @@ describe("session lock", () => {
 
     // Unlocked, the second save would finish while the first waits on its
     // keychain write, and the first would then write its expiry last.
-    await Promise.all([
+    const saves = Promise.all([
       saveToken("first.tok", expiry["first.tok"]),
       saveToken("second.tok", expiry["second.tok"]),
     ]);
+    await nextMacrotask();
+    firstWrite.resolve();
+    await saves;
 
     const meta = JSON.parse(readFileSync(join(tmpHome, "auth.json"), "utf-8")) as { expiresAt: string };
     expect(meta.expiresAt).toBe(expiry[native.value!]);
@@ -475,11 +519,17 @@ describe("session lock", () => {
 
   test("a migration racing a logout cannot bring the session back", async () => {
     const native = new MemoryKeychain();
-    native.slow.add("legacy.tok");
+    const migrationWrite = Promise.withResolvers<void>();
+    native.hold.set("legacy.tok", migrationWrite.promise);
     _setKeychainForTests(native);
     writeFileSync(join(tmpHome, "auth.json"), JSON.stringify({ token: "legacy.tok", expiresAt: inAnHour() }));
 
-    await Promise.all([getToken(), clearToken()]);
+    // Unlocked, the logout would finish while the migration waits on its
+    // keychain write, and the migration would then rewrite auth.json.
+    const both = Promise.all([getToken(), clearToken()]);
+    await nextMacrotask();
+    migrationWrite.resolve();
+    await both;
 
     expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
     expect(native.value).toBeNull();

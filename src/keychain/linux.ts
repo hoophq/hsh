@@ -1,4 +1,5 @@
 import { spawnSync } from "child_process";
+import { runTool } from "./exec.ts";
 import type { KeychainBackend } from "./interface.ts";
 import { profileKey } from "./profile.ts";
 
@@ -63,33 +64,27 @@ export class LinuxKeychain implements KeychainBackend {
 
     // secret-tool store reads the secret from stdin — never on the command line.
     const profile = this.profile;
-    const result = spawnSync("secret-tool", [
+    const result = await runTool("secret-tool", [
       "store",
       "--label", `hsh token (${profile})`,
       ATTR_KEY, ATTR_VAL,
       PROFILE_ATTR, profile,
-    ], {
-      input: value,
-      stdio: ["pipe", "pipe", "pipe"],
-      timeout: TIMEOUT_MS,
-    });
+    ], { input: value, timeoutMs: TIMEOUT_MS });
 
     if (result.error) {
       throw new Error(`libsecret set timed out or failed to spawn: ${result.error.message}`);
     }
     if (result.status !== 0) {
-      throw new Error(
-        `libsecret set failed (exit ${result.status}): ${result.stderr?.toString().trim()}`,
-      );
+      throw new Error(`libsecret set failed (exit ${result.status}): ${result.stderr.trim()}`);
     }
   }
 
   async get(): Promise<string | null> {
-    const result = spawnSync("secret-tool", [
+    const result = await runTool("secret-tool", [
       "lookup",
       ATTR_KEY, ATTR_VAL,
       PROFILE_ATTR, this.profile,
-    ], { stdio: "pipe", timeout: TIMEOUT_MS });
+    ], { timeoutMs: TIMEOUT_MS });
 
     if (result.error) {
       // Timeout or spawn failure — treat as absent rather than crashing.
@@ -100,23 +95,23 @@ export class LinuxKeychain implements KeychainBackend {
       return null;
     }
 
-    const token = result.stdout?.toString().trim();
+    const token = result.stdout.trim();
     return token || null;
   }
 
   async delete(): Promise<void> {
-    const result = spawnSync("secret-tool", [
+    const result = await runTool("secret-tool", [
       "clear",
       ATTR_KEY, ATTR_VAL,
       PROFILE_ATTR, this.profile,
-    ], { stdio: "pipe", timeout: TIMEOUT_MS });
+    ], { timeoutMs: TIMEOUT_MS });
 
     if (result.error) {
       throw new Error(`libsecret delete timed out or failed to spawn: ${result.error.message}`);
     }
     // `secret-tool clear` exits 1 with nothing on stderr when no item
     // matched; with an error message, the daemon failed to delete.
-    const stderr = result.stderr?.toString().trim() ?? "";
+    const stderr = result.stderr.trim();
     if (result.status !== 0 && !(result.status === 1 && stderr === "")) {
       throw new Error(`libsecret delete failed (exit ${result.status}): ${stderr}`);
     }

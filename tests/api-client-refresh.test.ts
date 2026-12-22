@@ -141,8 +141,6 @@ describe("HoopApiClient: X-New-Access-Token rotation (ENG-349)", () => {
         },
       );
       await client.listConnections();
-      // Give the fire-and-forget persist a tick to complete.
-      await new Promise((r) => setTimeout(r, 10));
       expect(handlerCalls).toBe(1);
       expect(handlerArg).toBe(newToken);
     } finally {
@@ -265,8 +263,7 @@ describe("HoopApiClient: X-New-Access-Token rotation (ENG-349)", () => {
       const client = createClient(`http://127.0.0.1:${server.port}`, "tok");
       await client.listConnections();
 
-      // Give the fire-and-forget persist a tick to complete.
-      await new Promise((r) => setTimeout(r, 50));
+      // No wait needed: the request settles only after the persist.
 
       // With HSH_KEYCHAIN_BACKEND=file, the token lands in ~/.hsh/token
       // and the metadata (expiresAt) lands in auth.json (no token field).
@@ -352,8 +349,6 @@ describe("HoopApiClient: X-New-Access-Token rotation (ENG-349)", () => {
       } catch (e) {
         caught = e;
       }
-      // Give the fire-and-forget persist a tick to complete.
-      await new Promise((r) => setTimeout(r, 10));
       // The original error still surfaces.
       expect(caught).toBeDefined();
       // But the rotation took effect.
@@ -390,6 +385,45 @@ describe("HoopApiClient: X-New-Access-Token rotation (ENG-349)", () => {
       expect(conns).toEqual([]);
       // In-memory rotation still happened.
       expect(client.getToken()).toBe(newToken);
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("a pending persist does not hold up other work, and the request waits for it", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { [NEW_ACCESS_TOKEN_HEADER]: makeJwt() },
+        });
+      },
+    });
+    try {
+      const writeStarted = Promise.withResolvers<void>();
+      const writeDone = Promise.withResolvers<void>();
+      const client = new HoopApiClient(`http://127.0.0.1:${server.port}`, "tok", async () => {
+        writeStarted.resolve();
+        await writeDone.promise;
+      });
+
+      let settled = false;
+      const request = client.listConnections().then(() => {
+        settled = true;
+      });
+      await writeStarted.promise;
+
+      // Other I/O completes while the write is pending...
+      const other = await fetch(`http://127.0.0.1:${server.port}`);
+      expect(other.status).toBe(200);
+      // ...but the request does not settle before the write, so a caller
+      // that exits right after it cannot cut the write short.
+      expect(settled).toBe(false);
+
+      writeDone.resolve();
+      await request;
+      expect(settled).toBe(true);
     } finally {
       server.stop();
     }

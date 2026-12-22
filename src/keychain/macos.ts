@@ -1,4 +1,5 @@
 import { spawnSync } from "child_process";
+import { runTool } from "./exec.ts";
 import type { KeychainBackend } from "./interface.ts";
 import { profileKey } from "./profile.ts";
 
@@ -105,29 +106,23 @@ export class MacOSKeychain implements KeychainBackend {
       );
     }
 
-    const result = spawnSync("security", ["-i"], {
-      input: command,
-      stdio: ["pipe", "pipe", "pipe"],
-      timeout: TIMEOUT_MS,
-    });
+    const result = await runTool("security", ["-i"], { input: command, timeoutMs: TIMEOUT_MS });
 
     if (result.error) {
       throw new Error(`macOS Keychain set timed out or failed to spawn: ${result.error.message}`);
     }
     if (result.status !== 0) {
-      throw new Error(
-        `macOS Keychain set failed (exit ${result.status}): ${result.stderr?.toString().trim()}`,
-      );
+      throw new Error(`macOS Keychain set failed (exit ${result.status}): ${result.stderr.trim()}`);
     }
   }
 
   async get(): Promise<string | null> {
-    const result = spawnSync("security", [
+    const result = await runTool("security", [
       "find-generic-password",
       "-s", this.service,
       "-a", this.account,
       "-w", // print password to stdout only
-    ], { stdio: "pipe", timeout: TIMEOUT_MS });
+    ], { timeoutMs: TIMEOUT_MS });
 
     if (result.error) {
       // Timeout or spawn failure — treat as absent rather than crashing.
@@ -138,25 +133,23 @@ export class MacOSKeychain implements KeychainBackend {
       return null;
     }
 
-    const token = result.stdout?.toString().trim();
+    const token = result.stdout.trim();
     return token || null;
   }
 
   async delete(): Promise<void> {
-    const result = spawnSync("security", [
+    const result = await runTool("security", [
       "delete-generic-password",
       "-s", this.service,
       "-a", this.account,
-    ], { stdio: "pipe", timeout: TIMEOUT_MS });
+    ], { timeoutMs: TIMEOUT_MS });
 
     if (result.error) {
       throw new Error(`macOS Keychain delete timed out or failed to spawn: ${result.error.message}`);
     }
     // 44 = errSecItemNotFound: nothing to delete.
     if (result.status !== 0 && result.status !== 44) {
-      throw new Error(
-        `macOS Keychain delete failed (exit ${result.status}): ${result.stderr?.toString().trim()}`,
-      );
+      throw new Error(`macOS Keychain delete failed (exit ${result.status}): ${result.stderr.trim()}`);
     }
   }
 

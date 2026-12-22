@@ -181,6 +181,11 @@ export class HoopApiClient {
    */
   private token: string;
   private onTokenRefreshed: TokenRefreshHandler;
+  /**
+   * Rotated-token writes, chained in arrival order so an older token
+   * never lands after a newer one.  Never rejects.
+   */
+  private persisting: Promise<void> = Promise.resolve();
 
   constructor(apiUrl: string, token: string, onTokenRefreshed?: TokenRefreshHandler) {
     this.apiUrl = apiUrl.replace(/\/+$/, "");
@@ -225,12 +230,15 @@ export class HoopApiClient {
 
     debug("auth", "X-New-Access-Token received; rotating in-memory + persisting");
     this.token = trimmed;
-    // Fire-and-forget the async persist — the in-memory rotation is already
-    // done so this request and the next one are unaffected if the keychain
-    // write is slow. Errors are caught inside the handler itself.
-    this.onTokenRefreshed(trimmed).catch((err) => {
-      debug("auth", `failed to persist rotated token: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    // Persist in the background: the keychain helpers run as async child
+    // processes, so this response is checked and parsed meanwhile.
+    // request() still waits for the write before it settles, so a caller
+    // that exits right after cannot cut the write short.
+    this.persisting = this.persisting
+      .then(() => this.onTokenRefreshed(trimmed))
+      .catch((err) => {
+        debug("auth", `failed to persist rotated token: ${err instanceof Error ? err.message : String(err)}`);
+      });
   }
 
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -249,29 +257,33 @@ export class HoopApiClient {
     // the next handler, which may then return its own non-2xx).
     this.maybeRotateToken(response);
 
-    if (response.status === 401 || response.status === 403) {
-      // Per gateway/api/apiroutes/auth.go: a 401 reaches the client
-      // only when the silent refresh attempt itself failed (refresh
-      // token expired/revoked, IDP rejected, signature invalid).
-      // The user must re-login — there is nothing this client can do.
-      throw new AuthExpiredError();
-    }
-
-    if (!response.ok) {
-      let message = `API error: ${response.status} ${response.statusText}`;
-      try {
-        const body = (await response.json()) as { message?: string };
-        if (body.message) {
-          message = body.message;
-        }
-      } catch {
-        // ignore parse errors
+    try {
+      if (response.status === 401 || response.status === 403) {
+        // Per gateway/api/apiroutes/auth.go: a 401 reaches the client
+        // only when the silent refresh attempt itself failed (refresh
+        // token expired/revoked, IDP rejected, signature invalid).
+        // The user must re-login — there is nothing this client can do.
+        throw new AuthExpiredError();
       }
-      const err: ApiError = { message, status: response.status };
-      throw err;
-    }
 
-    return response.json() as Promise<T>;
+      if (!response.ok) {
+        let message = `API error: ${response.status} ${response.statusText}`;
+        try {
+          const body = (await response.json()) as { message?: string };
+          if (body.message) {
+            message = body.message;
+          }
+        } catch {
+          // ignore parse errors
+        }
+        const err: ApiError = { message, status: response.status };
+        throw err;
+      }
+
+      return (await response.json()) as T;
+    } finally {
+      await this.persisting;
+    }
   }
 
   /**
