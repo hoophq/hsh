@@ -1,4 +1,4 @@
-import type { KeychainBackend } from "./interface.ts";
+import type { KeychainBackend, KeychainBackendId } from "./interface.ts";
 import { MacOSKeychain } from "./macos.ts";
 import { LinuxKeychain } from "./linux.ts";
 import { FileKeychain } from "./file.ts";
@@ -39,25 +39,46 @@ export function _resetKeychainCache(): void {
   _cached = null;
 }
 
+/** Make `backend` the selected one — only intended for tests. */
+export function _setKeychainForTests(backend: KeychainBackend): void {
+  _cached = backend;
+}
+
+/**
+ * Backend for an id recorded in auth.json.  A session must be read and
+ * cleared where it was saved, even after HSH_KEYCHAIN_BACKEND or the
+ * daemon's availability changed; the selected backend is reused when it
+ * matches.
+ */
+export function keychainById(id: KeychainBackendId): KeychainBackend {
+  const selected = getKeychain();
+  return selected.id === id ? selected : create(id);
+}
+
+function create(id: KeychainBackendId): KeychainBackend {
+  switch (id) {
+    case "macos":
+      return new MacOSKeychain();
+    case "libsecret":
+      return new LinuxKeychain();
+    case "file":
+      return new FileKeychain();
+  }
+}
+
 function resolve(): KeychainBackend {
   const override = process.env.HSH_KEYCHAIN_BACKEND?.toLowerCase().trim();
 
   if (override) {
-    switch (override) {
-      case "macos":
-        return new MacOSKeychain();
-      case "libsecret":
-        return new LinuxKeychain();
-      case "file":
-        return new FileKeychain();
-      default:
-        // Unknown override value — warn and fall through to auto-detect.
-        // We don't throw because a mis-typed env var shouldn't break login.
-        console.error(
-          `[hsh] Unknown HSH_KEYCHAIN_BACKEND="${override}". ` +
-          `Valid values: macos, libsecret, file. Falling back to auto-detect.`,
-        );
+    if (override === "macos" || override === "libsecret" || override === "file") {
+      return create(override);
     }
+    // Unknown override value — warn and fall through to auto-detect.
+    // We don't throw because a mis-typed env var shouldn't break login.
+    console.error(
+      `[hsh] Unknown HSH_KEYCHAIN_BACKEND="${override}". ` +
+      `Valid values: macos, libsecret, file. Falling back to auto-detect.`,
+    );
   }
 
   const platform = process.platform;

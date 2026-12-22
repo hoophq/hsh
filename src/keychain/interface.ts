@@ -2,7 +2,7 @@
  * Keychain backend interface.
  *
  * Each backend stores a single string value (the JWT access token) under
- * a fixed service + account key.  The interface is intentionally minimal
+ * a key scoped to the hsh state directory.  The interface is intentionally minimal
  * and synchronous-feeling at the call site — all I/O is async but callers
  * `await` them directly.
  *
@@ -15,6 +15,9 @@
  * directly — it handles platform detection and availability checks.
  */
 export interface KeychainBackend {
+  /** Recorded with the session so reads and logout use the same backend. */
+  readonly id: KeychainBackendId;
+
   /** Human-readable name shown in debug/warning messages. */
   readonly name: string;
 
@@ -36,3 +39,6 @@ export interface KeychainBackend {
    */
   delete(): Promise<void>;
 }
+
+/** Stable backend identifier, recorded in auth.json next to the session. */
+export type KeychainBackendId = "macos" | "libsecret" | "file";

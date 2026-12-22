@@ -30,6 +30,7 @@ const TIMEOUT_MS = 5000;
  * the file backend.
  */
 export class LinuxKeychain implements KeychainBackend {
+  readonly id = "libsecret";
   readonly name = "libsecret (secret-tool)";
 
   /**

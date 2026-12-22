@@ -4,8 +4,10 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { FileKeychain } from "../src/keychain/file.ts";
 import { LinuxKeychain } from "../src/keychain/linux.ts";
-import { getKeychain, _resetKeychainCache } from "../src/keychain/auto.ts";
+import { getKeychain, _resetKeychainCache, _setKeychainForTests } from "../src/keychain/auto.ts";
+import type { KeychainBackend, KeychainBackendId } from "../src/keychain/interface.ts";
 import { profileKey } from "../src/keychain/profile.ts";
+import { saveToken, getToken, clearToken } from "../src/auth/store.ts";
 
 /**
  * Tests for the keychain abstraction layer (RD-184).
@@ -339,6 +341,67 @@ describe("auth/store via FileKeychain", () => {
     const tok = await getToken();
     // User must still be authenticated regardless of migration success/failure.
     expect(tok).toBe(legacyToken);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// auth/store — the session stays with the backend that saved it
+// ---------------------------------------------------------------------------
+
+/** In-memory backend standing in for a native keychain. */
+class MemoryKeychain implements KeychainBackend {
+  readonly name = "memory";
+  value: string | null = null;
+
+  constructor(readonly id: KeychainBackendId = "libsecret") {}
+
+  async set(value: string): Promise<void> {
+    this.value = value;
+  }
+
+  async get(): Promise<string | null> {
+    return this.value;
+  }
+
+  async delete(): Promise<void> {
+    this.value = null;
+  }
+}
+
+describe("auth/store backend switches", () => {
+  const inAnHour = () => new Date(Date.now() + 3600_000).toISOString();
+
+  test("auth.json records the backend that holds the token", async () => {
+    await saveToken("a.b.c", inAnHour());
+    const meta = JSON.parse(readFileSync(join(tmpHome, "auth.json"), "utf-8")) as { backend?: string };
+    expect(meta.backend).toBe("file");
+  });
+
+  test("a session is still read from its backend after the selection changes", async () => {
+    await saveToken("file.saved.tok", inAnHour());
+    const native = new MemoryKeychain();
+    _setKeychainForTests(native);
+    expect(await getToken()).toBe("file.saved.tok");
+  });
+
+  test("logout clears the backend that holds the token, not the selected one", async () => {
+    await saveToken("file.saved.tok", inAnHour());
+    const native = new MemoryKeychain();
+    native.value = "unrelated";
+    _setKeychainForTests(native);
+    await clearToken();
+    expect(existsSync(join(tmpHome, "token"))).toBe(false);
+    expect(native.value).toBe("unrelated");
+  });
+
+  test("a save in a new backend removes the token from the old one", async () => {
+    await saveToken("old.file.tok", inAnHour());
+    const native = new MemoryKeychain();
+    _setKeychainForTests(native);
+    await saveToken("new.native.tok", inAnHour());
+    expect(native.value).toBe("new.native.tok");
+    expect(existsSync(join(tmpHome, "token"))).toBe(false);
+    expect(await getToken()).toBe("new.native.tok");
   });
 });
 

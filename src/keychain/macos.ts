@@ -57,6 +57,7 @@ function assertRepresentable(value: string): void {
  * direct invocation.
  */
 export class MacOSKeychain implements KeychainBackend {
+  readonly id = "macos";
   readonly name = "macOS Keychain";
 
   /**

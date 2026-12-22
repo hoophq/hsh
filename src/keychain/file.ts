@@ -21,6 +21,7 @@ import type { KeychainBackend } from "./interface.ts";
  * For headless environments, 0600 permissions remain the appropriate control.
  */
 export class FileKeychain implements KeychainBackend {
+  readonly id = "file";
   readonly name = "file (fallback)";
 
   private tokenPath(): string {

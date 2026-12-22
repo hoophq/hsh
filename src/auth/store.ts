@@ -2,7 +2,8 @@ import { join } from "path";
 import { readFileSync, existsSync, unlinkSync } from "fs";
 import { getHshDir } from "../config/store.ts";
 import { safeWriteJson } from "../util/safe-write.ts";
-import { getKeychain } from "../keychain/auto.ts";
+import { getKeychain, keychainById } from "../keychain/auto.ts";
+import type { KeychainBackend, KeychainBackendId } from "../keychain/interface.ts";
 
 /**
  * Token metadata persisted to auth.json.
@@ -20,6 +21,11 @@ import { getKeychain } from "../keychain/auto.ts";
 export interface AuthData {
   expiresAt: string;
   email?: string;
+  /**
+   * Backend that holds the token.  Reads and logout use it even when the
+   * auto-detected backend or HSH_KEYCHAIN_BACKEND has changed since.
+   */
+  backend?: KeychainBackendId;
 }
 
 /** Shape of the legacy auth.json that included the token inline. */
@@ -29,6 +35,21 @@ interface LegacyAuthData extends AuthData {
 
 function getAuthPath(): string {
   return join(getHshDir(), "auth.json");
+}
+
+/**
+ * Where this session's token lives: the backend recorded when it was
+ * saved, or the selected one for a session saved before that was recorded.
+ */
+function sessionKeychain(meta: AuthData | null): KeychainBackend {
+  switch (meta?.backend) {
+    case "macos":
+    case "libsecret":
+    case "file":
+      return keychainById(meta.backend);
+    default:
+      return getKeychain();
+  }
 }
 
 export function getAuthData(): AuthData | null {
@@ -86,21 +107,35 @@ export async function getToken(): Promise<string | null> {
     return null;
   }
 
-  return getKeychain().get();
+  return sessionKeychain(meta).get();
 }
 
 export async function saveToken(token: string, expiresAt: string, email?: string): Promise<void> {
-  // Store the token in the OS keychain.
-  await getKeychain().set(token);
+  const previous = sessionKeychain(getAuthData());
+  const keychain = getKeychain();
+  await keychain.set(token);
 
   // Persist only the non-sensitive metadata to auth.json.
-  const data: AuthData = { expiresAt, ...(email ? { email } : {}) };
+  const data: AuthData = { expiresAt, ...(email ? { email } : {}), backend: keychain.id };
   safeWriteJson(getAuthPath(), data, { mode: 0o600 });
+
+  // The backend changed since the last save: the old token must not stay
+  // behind where nothing points at it anymore.
+  if (previous.id !== keychain.id) {
+    try {
+      await previous.delete();
+    } catch (err) {
+      console.error(
+        `[hsh] Could not remove the previous token from ${previous.name}: ` +
+        (err instanceof Error ? err.message : String(err)),
+      );
+    }
+  }
 }
 
 export async function clearToken(): Promise<void> {
   // Remove from keychain.
-  await getKeychain().delete();
+  await sessionKeychain(getAuthData()).delete();
 
   // Remove metadata file.
   const path = getAuthPath();
@@ -162,9 +197,10 @@ export async function saveTokenFromJwt(token: string): Promise<void> {
 async function migrateFromLegacy(legacy: LegacyAuthData): Promise<boolean> {
   if (!legacy.token) return true;
   try {
-    await getKeychain().set(legacy.token);
+    const keychain = getKeychain();
+    await keychain.set(legacy.token);
     const { token: _dropped, ...meta } = legacy;
-    safeWriteJson(getAuthPath(), meta, { mode: 0o600 });
+    safeWriteJson(getAuthPath(), { ...meta, backend: keychain.id }, { mode: 0o600 });
     return true;
   } catch {
     // Keychain unavailable or write failed — leave auth.json intact.
