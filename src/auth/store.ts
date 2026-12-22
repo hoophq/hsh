@@ -129,13 +129,27 @@ export async function saveToken(token: string, expiresAt: string, email?: string
   await withSessionLock(async () => {
     const meta = getAuthData();
     const keychain = getKeychain();
+    // set() overwrites the session's token when it stays in this backend:
+    // keep it to put back if auth.json cannot be written.
+    const replaced = meta && sessionKeychain(meta).id === keychain.id ? await keychain.get() : null;
     await keychain.set(token);
 
     // Persist only the non-sensitive metadata to auth.json.  Older tokens in
     // other backends stay recorded until removed, so logout still finds them.
     const data: AuthData = { expiresAt, ...(email ? { email } : {}), backend: keychain.id };
     const stale = staleBackends(meta, keychain.id);
-    writeAuthFile(data, stale);
+    try {
+      writeAuthFile(data, stale);
+    } catch (err) {
+      // auth.json still describes the previous session: leave the keychain
+      // matching it instead of holding a token nothing points at.
+      try {
+        await (replaced !== null ? keychain.set(replaced) : keychain.delete());
+      } catch (undo) {
+        throw new Error(`${errorText(err)}; the new token also stayed in ${keychain.name}: ${errorText(undo)}`);
+      }
+      throw err;
+    }
 
     if (stale.length === 0) return;
     const remaining: KeychainBackendId[] = [];

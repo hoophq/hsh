@@ -10,6 +10,7 @@ import { getKeychain, _resetKeychainCache, _setKeychainForTests } from "../src/k
 import type { KeychainBackend, KeychainBackendId } from "../src/keychain/interface.ts";
 import { profileKey } from "../src/keychain/profile.ts";
 import { saveToken, getToken, clearToken } from "../src/auth/store.ts";
+import * as safeWriteModule from "../src/util/safe-write.ts";
 
 /**
  * Tests for the keychain abstraction layer (RD-184).
@@ -486,6 +487,42 @@ describe("auth/store backend switches", () => {
     expect(existsSync(join(tmpHome, "token"))).toBe(false);
     expect(native.value).toBeNull();
     expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
+  });
+});
+
+describe("saveToken when auth.json cannot be written", () => {
+  const failWrites = () =>
+    spyOn(safeWriteModule, "safeWriteJson").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+
+  test("the token it replaced is put back", async () => {
+    const native = new MemoryKeychain();
+    _setKeychainForTests(native);
+    await saveToken("old.tok", inAnHour());
+
+    const write = failWrites();
+    try {
+      await expect(saveToken("new.tok", inAnHour())).rejects.toThrow("disk full");
+    } finally {
+      write.mockRestore();
+    }
+    expect(native.value).toBe("old.tok");
+  });
+
+  test("a token written to a new backend is removed again", async () => {
+    await saveToken("old.file.tok", inAnHour());
+    const native = new MemoryKeychain();
+    _setKeychainForTests(native);
+
+    const write = failWrites();
+    try {
+      await expect(saveToken("new.native.tok", inAnHour())).rejects.toThrow("disk full");
+    } finally {
+      write.mockRestore();
+    }
+    expect(native.value).toBeNull();
+    expect(await getToken()).toBe("old.file.tok");
   });
 });
 
