@@ -27,6 +27,11 @@ export interface AuthData {
    * auto-detected backend or HSH_KEYCHAIN_BACKEND has changed since.
    */
   backend?: KeychainBackendId;
+  /**
+   * Backends that held an earlier token whose removal failed.  They stay
+   * recorded until it is removed: the next save and logout retry it.
+   */
+  staleBackends?: KeychainBackendId[];
 }
 
 /** Shape of the legacy auth.json that included the token inline. */
@@ -43,14 +48,22 @@ function getAuthPath(): string {
  * saved, or the selected one for a session saved before that was recorded.
  */
 function sessionKeychain(meta: AuthData | null): KeychainBackend {
-  switch (meta?.backend) {
-    case "macos":
-    case "libsecret":
-    case "file":
-      return keychainById(meta.backend);
-    default:
-      return getKeychain();
-  }
+  return isBackendId(meta?.backend) ? keychainById(meta.backend) : getKeychain();
+}
+
+function isBackendId(id: unknown): id is KeychainBackendId {
+  return id === "macos" || id === "libsecret" || id === "file";
+}
+
+/** Backends that may still hold an older token, other than `current`. */
+function staleBackends(meta: AuthData | null, current: KeychainBackendId): KeychainBackendId[] {
+  const recorded = Array.isArray(meta?.staleBackends) ? meta.staleBackends.filter(isBackendId) : [];
+  const previous = isBackendId(meta?.backend) ? meta.backend : current;
+  return [...new Set([previous, ...recorded])].filter((id) => id !== current);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** auth.json as stored, including a legacy inline token. */
@@ -114,57 +127,65 @@ export async function getToken(): Promise<string | null> {
  */
 export async function saveToken(token: string, expiresAt: string, email?: string): Promise<void> {
   await withSessionLock(async () => {
-    const previous = sessionKeychain(getAuthData());
+    const meta = getAuthData();
     const keychain = getKeychain();
     await keychain.set(token);
 
-    // Persist only the non-sensitive metadata to auth.json.
+    // Persist only the non-sensitive metadata to auth.json.  Older tokens in
+    // other backends stay recorded until removed, so logout still finds them.
     const data: AuthData = { expiresAt, ...(email ? { email } : {}), backend: keychain.id };
-    safeWriteJson(getAuthPath(), data, { mode: 0o600 });
+    const stale = staleBackends(meta, keychain.id);
+    writeAuthFile(data, stale);
 
-    // The backend changed since the last save: the old token must not stay
-    // behind where nothing points at it anymore.
-    if (previous.id !== keychain.id) {
+    if (stale.length === 0) return;
+    const remaining: KeychainBackendId[] = [];
+    for (const id of stale) {
+      const backend = keychainById(id);
       try {
-        await previous.delete();
+        await backend.delete();
       } catch (err) {
-        console.error(
-          `[hsh] Could not remove the previous token from ${previous.name}: ` +
-          (err instanceof Error ? err.message : String(err)),
-        );
+        remaining.push(id);
+        console.error(`[hsh] Could not remove the previous token from ${backend.name}: ${errorText(err)}`);
       }
     }
+    if (remaining.length < stale.length) writeAuthFile(data, remaining);
   });
+}
+
+function writeAuthFile(data: AuthData, stale: KeychainBackendId[]): void {
+  safeWriteJson(getAuthPath(), stale.length > 0 ? { ...data, staleBackends: stale } : data, { mode: 0o600 });
 }
 
 /**
  * Remove the session.  Throws when a credential could not be removed, so
- * logout never reports success while a token is still usable.  When the
+ * logout never reports success while a token is still usable.  When a
  * recorded backend fails to delete, auth.json is kept: it names the
- * backend a retried `hsh logout` must clear.
+ * backends a retried `hsh logout` must clear.
  */
 export async function clearToken(): Promise<void> {
   await withSessionLock(async () => {
     const meta = getAuthData();
-    const keychain = sessionKeychain(meta);
+    const current = sessionKeychain(meta);
+    const backends = [current, ...staleBackends(meta, current.id).map(keychainById)];
     const failures: string[] = [];
 
-    let tokenCleared = true;
-    try {
-      await keychain.delete();
-    } catch (err) {
-      tokenCleared = false;
-      failures.push(`${keychain.name}: ${err instanceof Error ? err.message : String(err)}`);
+    for (const keychain of backends) {
+      try {
+        await keychain.delete();
+      } catch (err) {
+        failures.push(`${keychain.name}: ${errorText(err)}`);
+      }
     }
+    const tokensCleared = failures.length === 0;
 
     // Without a recorded backend (legacy inline token) the two steps are
     // independent: auth.json itself may hold the token.
-    if (tokenCleared || !meta?.backend) {
+    if (tokensCleared || !meta?.backend) {
       try {
         unlinkSync(getAuthPath());
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-          failures.push(`auth.json: ${err instanceof Error ? err.message : String(err)}`);
+          failures.push(`auth.json: ${errorText(err)}`);
         }
       }
     }

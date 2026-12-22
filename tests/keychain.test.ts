@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -461,6 +461,31 @@ describe("auth/store backend switches", () => {
     expect(native.value).toBe("new.native.tok");
     expect(existsSync(join(tmpHome, "token"))).toBe(false);
     expect(await getToken()).toBe("new.native.tok");
+  });
+
+  test("an old token whose removal failed is still cleared by logout", async () => {
+    await saveToken("old.file.tok", inAnHour());
+    const native = new MemoryKeychain();
+    _setKeychainForTests(native);
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const fileDelete = spyOn(FileKeychain.prototype, "delete").mockImplementation(async () => {
+      throw new Error("busy");
+    });
+    try {
+      await saveToken("new.native.tok", inAnHour());
+      expect(await getToken()).toBe("new.native.tok");
+      // The old token is still on disk: logout must not report success.
+      await expect(clearToken()).rejects.toThrow(/file \(fallback\): busy/);
+      expect(existsSync(join(tmpHome, "auth.json"))).toBe(true);
+    } finally {
+      fileDelete.mockRestore();
+      quiet.mockRestore();
+    }
+
+    await clearToken();
+    expect(existsSync(join(tmpHome, "token"))).toBe(false);
+    expect(native.value).toBeNull();
+    expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
   });
 });
 

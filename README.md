@@ -263,7 +263,8 @@ HSH_KEYCHAIN_BACKEND=libsecret  # force libsecret (linux only)
 `auth.json` records which backend holds the token, so the session keeps
 working, and `hsh logout` clears it, after the override or the detected
 backend changes. The next `hsh login` stores the token in the newly selected
-backend and removes it from the old one.
+backend and removes it from the old one; if that removal fails, the old
+backend stays recorded and the next login or `hsh logout` retries it.
 
 Note: the fallback file is deliberately **not** encrypted — an encryption
 key stored next to the file would add no real protection. `600`
