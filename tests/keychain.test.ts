@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, existsSync, readFileSync, statSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { FileKeychain } from "../src/keychain/file.ts";
+import { LinuxKeychain } from "../src/keychain/linux.ts";
 import { getKeychain, _resetKeychainCache } from "../src/keychain/auto.ts";
 
 /**
@@ -139,6 +140,52 @@ describe("getKeychain auto-detector", () => {
     const second = getKeychain();
     // Different object instances after reset.
     expect(first).not.toBe(second);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// LinuxKeychain.isAvailable — probe against a stand-in secret-tool
+// ---------------------------------------------------------------------------
+
+describe("LinuxKeychain.isAvailable", () => {
+  let binDir: string;
+  let originalPath: string | undefined;
+
+  beforeEach(() => {
+    binDir = mkdtempSync(join(tmpdir(), "hsh-fake-secret-tool-"));
+    originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${originalPath ?? ""}`;
+  });
+
+  afterEach(() => {
+    process.env.PATH = originalPath;
+    rmSync(binDir, { recursive: true, force: true });
+  });
+
+  function fakeSecretTool(body: string): void {
+    const path = join(binDir, "secret-tool");
+    writeFileSync(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+  }
+
+  test("a clean miss (exit 1, no stderr) means the daemon answered", () => {
+    fakeSecretTool("exit 1");
+    expect(LinuxKeychain.isAvailable()).toBe(true);
+  });
+
+  test("a D-Bus error the old phrase list missed means unavailable", () => {
+    fakeSecretTool('echo "secret-tool: Cannot autolaunch D-Bus without X11 \\$DISPLAY" >&2; exit 1');
+    expect(LinuxKeychain.isAvailable()).toBe(false);
+  });
+
+  test("a translated error means unavailable", () => {
+    fakeSecretTool('echo "secret-tool: Impossible de se connecter au bus" >&2; exit 1');
+    expect(LinuxKeychain.isAvailable()).toBe(false);
+  });
+
+  test("any other exit status means unavailable", () => {
+    fakeSecretTool("exit 2");
+    expect(LinuxKeychain.isAvailable()).toBe(false);
   });
 });
 

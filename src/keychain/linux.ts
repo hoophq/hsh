@@ -80,11 +80,13 @@ export class LinuxKeychain implements KeychainBackend {
   }
 
   /**
-   * Check whether `secret-tool` is installed AND a Secret Service daemon is
-   * reachable.  We do this by attempting a `lookup` for a non-existent key:
-   * if the daemon is absent the command exits with a D-Bus error (non-zero);
-   * if it's present it exits 0 (no item found) or 1 (no such item) but NOT
-   * with a D-Bus connection error.
+   * Check whether `secret-tool` is installed AND a Secret Service daemon
+   * answers.  We look up an item that never exists: with a working daemon
+   * `secret-tool` exits 1 and prints nothing.  Without a session bus or a
+   * daemon it also exits 1 but prints the error ("Cannot autolaunch D-Bus
+   * without X11 $DISPLAY", "The name is not activatable", …, possibly
+   * translated).  So the probe fails closed: any stderr output, any other
+   * status, a signal or a timeout means "use the file backend".
    *
    * We also check that the binary exists first to avoid a slow timeout when
    * the PATH lookup itself fails.
@@ -94,26 +96,14 @@ export class LinuxKeychain implements KeychainBackend {
     const which = spawnSync("which", ["secret-tool"], { stdio: "pipe" });
     if (which.status !== 0) return false;
 
-    // Probe the daemon: try to look up a deliberately missing item.
-    // Exit 0 = "no such item" (daemon up), non-zero with D-Bus error = daemon down.
     const probe = spawnSync("secret-tool", ["lookup", "__hsh_probe__", "__absent__"], {
       stdio: "pipe",
       timeout: 2000,
     });
-
     if (probe.error) return false; // spawn failed (binary gone, timeout, etc.)
 
-    // If stderr contains "No such interface" or "Failed to connect" the
-    // daemon isn't running.
-    const stderr = probe.stderr?.toString() ?? "";
-    if (
-      stderr.includes("Failed to connect") ||
-      stderr.includes("No such interface") ||
-      stderr.includes("Could not connect")
-    ) {
-      return false;
-    }
-
-    return true;
+    // 1 = clean miss; 0 = someone stored an item under the probe attribute.
+    const answered = probe.status === 0 || probe.status === 1;
+    return answered && (probe.stderr?.length ?? 0) === 0;
   }
 }
