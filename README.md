@@ -247,6 +247,9 @@ The session token itself is stored in the OS keychain, not on disk:
 | Linux (desktop) | Secret Service / libsecret (via `secret-tool`, requires a running daemon such as gnome-keyring) |
 | Linux (headless/CI), Windows, others | Plaintext fallback file `~/.hsh/token`, mode `600` |
 
+Each state directory (`~/.hsh` or `HSH_HOME`) has its own keychain item,
+keyed by the directory's path, so profiles never share a token.
+
 The backend is auto-detected. Override it with the `HSH_KEYCHAIN_BACKEND`
 environment variable:
 

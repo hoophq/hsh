@@ -1,8 +1,8 @@
 import { spawnSync } from "child_process";
 import type { KeychainBackend } from "./interface.ts";
+import { profileKey } from "./profile.ts";
 
 const DEFAULT_SERVICE = "hsh";
-const DEFAULT_ACCOUNT = "token";
 
 /**
  * Bounded timeout for all keychain CLI calls (ms).
@@ -42,7 +42,7 @@ function assertRepresentable(value: string): void {
  *
  * Keychain item attributes:
  *   service  = "hsh"
- *   account  = "token"
+ *   account  = canonical path of the hsh state directory (see profileKey)
  *   kind     = "application password"
  *
  * The token value is passed to `security` in **interactive mode**
@@ -62,12 +62,17 @@ export class MacOSKeychain implements KeychainBackend {
   /**
    * Service/account are injectable for integration tests so they can
    * operate on a scratch keychain item instead of the real hsh token.
-   * Production code always uses the defaults.
+   * Production code passes neither: the account then follows HSH_HOME, so
+   * each state directory has its own item.
    */
   constructor(
     private readonly service: string = DEFAULT_SERVICE,
-    private readonly account: string = DEFAULT_ACCOUNT,
+    private readonly fixedAccount?: string,
   ) {}
+
+  private get account(): string {
+    return this.fixedAccount ?? profileKey();
+  }
 
   async set(value: string): Promise<void> {
     assertRepresentable(value);

@@ -1,9 +1,10 @@
 import { spawnSync } from "child_process";
 import type { KeychainBackend } from "./interface.ts";
+import { profileKey } from "./profile.ts";
 
-const LABEL = "hsh token";
 const ATTR_KEY = "application";
 const ATTR_VAL = "hsh";
+const PROFILE_ATTR = "profile";
 
 /**
  * Bounded timeout for all secret-tool CLI calls (ms).
@@ -17,8 +18,9 @@ const TIMEOUT_MS = 5000;
  * Fedora).  Requires a running Secret Service daemon (gnome-keyring or
  * KWallet with the compatibility bridge).
  *
- * Items are stored with a single lookup attribute:
+ * Items are stored with two lookup attributes:
  *   application = "hsh"
+ *   profile     = canonical path of the hsh state directory (see profileKey)
  *
  * `secret-tool` reads the secret from stdin on `store` and prints it to
  * stdout on `lookup` — no shell quoting issues with the token value.
@@ -30,12 +32,25 @@ const TIMEOUT_MS = 5000;
 export class LinuxKeychain implements KeychainBackend {
   readonly name = "libsecret (secret-tool)";
 
+  /**
+   * The profile is injectable for integration tests so they can operate on
+   * a scratch item.  Production code passes none: the profile then follows
+   * HSH_HOME, so each state directory has its own item.
+   */
+  constructor(private readonly fixedProfile?: string) {}
+
+  private get profile(): string {
+    return this.fixedProfile ?? profileKey();
+  }
+
   async set(value: string): Promise<void> {
     // secret-tool store reads the secret from stdin — never on the command line.
+    const profile = this.profile;
     const result = spawnSync("secret-tool", [
       "store",
-      "--label", LABEL,
+      "--label", `hsh token (${profile})`,
       ATTR_KEY, ATTR_VAL,
+      PROFILE_ATTR, profile,
     ], {
       input: value,
       stdio: ["pipe", "pipe", "pipe"],
@@ -56,6 +71,7 @@ export class LinuxKeychain implements KeychainBackend {
     const result = spawnSync("secret-tool", [
       "lookup",
       ATTR_KEY, ATTR_VAL,
+      PROFILE_ATTR, this.profile,
     ], { stdio: "pipe", timeout: TIMEOUT_MS });
 
     if (result.error) {
@@ -75,6 +91,7 @@ export class LinuxKeychain implements KeychainBackend {
     spawnSync("secret-tool", [
       "clear",
       ATTR_KEY, ATTR_VAL,
+      PROFILE_ATTR, this.profile,
     ], { stdio: "pipe", timeout: TIMEOUT_MS });
     // Ignore exit code — non-zero just means it wasn't there.
   }

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { FileKeychain } from "../src/keychain/file.ts";
 import { LinuxKeychain } from "../src/keychain/linux.ts";
 import { getKeychain, _resetKeychainCache } from "../src/keychain/auto.ts";
+import { profileKey } from "../src/keychain/profile.ts";
 
 /**
  * Tests for the keychain abstraction layer (RD-184).
@@ -190,6 +191,35 @@ describe("LinuxKeychain.isAvailable", () => {
 });
 
 // ---------------------------------------------------------------------------
+// profileKey — native items are scoped to the state directory
+// ---------------------------------------------------------------------------
+
+describe("profileKey", () => {
+  test("two HSH_HOMEs get different keys", () => {
+    const other = mkdtempSync(join(tmpdir(), "hsh-keychain-other-"));
+    try {
+      const first = profileKey();
+      process.env.HSH_HOME = other;
+      expect(profileKey()).not.toBe(first);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  test("a symlinked HSH_HOME shares its target's key", () => {
+    const link = join(tmpdir(), `hsh-keychain-link-${process.pid}-${Date.now()}`);
+    symlinkSync(tmpHome, link);
+    try {
+      const direct = profileKey();
+      process.env.HSH_HOME = link;
+      expect(profileKey()).toBe(direct);
+    } finally {
+      unlinkSync(link);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // auth/store integration — uses keychain via getKeychain()
 // ---------------------------------------------------------------------------
 
@@ -366,5 +396,73 @@ darwinOnly("MacOSKeychain (real keychain, scratch service)", () => {
     await expect(kc.set("line1\nline2")).rejects.toThrow(/control characters/);
     // Nothing must have been stored.
     expect(await kc.get()).toBeNull();
+  });
+
+  test("each HSH_HOME gets its own item", async () => {
+    const other = mkdtempSync(join(tmpdir(), "hsh-keychain-other-"));
+    const scoped = new MacOSKeychain(`${scratchService}-scoped`);
+    try {
+      await scoped.set("profile-a");
+      process.env.HSH_HOME = other;
+      expect(await scoped.get()).toBeNull();
+      await scoped.set("profile-b");
+      process.env.HSH_HOME = tmpHome;
+      expect(await scoped.get()).toBe("profile-a");
+    } finally {
+      await scoped.delete();
+      process.env.HSH_HOME = other;
+      await scoped.delete();
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// LinuxKeychain — real Secret Service integration (when a daemon answers)
+// ---------------------------------------------------------------------------
+//
+// Runs where secret-tool and a Secret Service daemon are available, e.g.
+// `dbus-run-session` with an unlocked gnome-keyring. Uses scratch profiles
+// so the real hsh item is never touched.
+
+const secretServiceOnly =
+  process.platform === "linux" && LinuxKeychain.isAvailable() ? describe : describe.skip;
+
+secretServiceOnly("LinuxKeychain (real Secret Service, scratch profile)", () => {
+  const scratch = `hsh-test-${process.pid}-${Date.now()}`;
+  const kc = new LinuxKeychain(scratch);
+
+  afterEach(async () => {
+    await kc.delete();
+  });
+
+  test("set/get round-trip", async () => {
+    await kc.set("scratch-token-value");
+    expect(await kc.get()).toBe("scratch-token-value");
+  });
+
+  test("delete is idempotent", async () => {
+    await kc.set("x");
+    await kc.delete();
+    await kc.delete();
+    expect(await kc.get()).toBeNull();
+  });
+
+  test("each HSH_HOME gets its own item", async () => {
+    const other = mkdtempSync(join(tmpdir(), "hsh-keychain-other-"));
+    const scoped = new LinuxKeychain();
+    try {
+      await scoped.set("profile-a");
+      process.env.HSH_HOME = other;
+      expect(await scoped.get()).toBeNull();
+      await scoped.set("profile-b");
+      process.env.HSH_HOME = tmpHome;
+      expect(await scoped.get()).toBe("profile-a");
+    } finally {
+      await scoped.delete();
+      process.env.HSH_HOME = other;
+      await scoped.delete();
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 });
