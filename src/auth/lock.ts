@@ -48,28 +48,52 @@ export async function withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
 async function acquire(path: string, owner: string): Promise<void> {
   const deadline = Date.now() + WAIT_MS;
   for (;;) {
-    try {
-      writeFileSync(path, owner, { flag: "wx", mode: 0o600 });
-      return;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    }
-
-    const stale = staleOwner(path);
-    if (stale !== null) {
-      // Only remove the lock we judged stale, not one taken over since.
-      try {
-        if (readFileSync(path, "utf-8") === stale) unlinkSync(path);
-      } catch {
-        // Released meanwhile.
-      }
-      continue;
-    }
+    if (create(path, owner)) return;
+    if (staleOwner(path) !== null && breakStale(path, owner)) continue;
     if (Date.now() >= deadline) {
       throw new Error(`timed out waiting for another hsh process to finish updating the session (${path})`);
     }
     await sleep(RETRY_MS);
   }
+}
+
+/** Create `path` holding `owner`; false when it already exists. */
+function create(path: string, owner: string): boolean {
+  try {
+    writeFileSync(path, owner, { flag: "wx", mode: 0o600 });
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return false;
+  }
+}
+
+/**
+ * Remove the lock at `path` if its holder is gone.  Two waiters that saw
+ * the same dead holder must not both remove it: the later one would remove
+ * the lock the earlier one has taken since.  So the check and the removal
+ * run under a guard file only one process can create.  Returns false when
+ * another process holds the guard.
+ */
+function breakStale(path: string, owner: string): boolean {
+  const guard = `${path}.break`;
+  if (!create(guard, owner)) {
+    // A holder that died inside this short section leaves the guard behind.
+    const abandoned = staleOwner(guard);
+    try {
+      if (abandoned !== null && readFileSync(guard, "utf-8") === abandoned) unlinkSync(guard);
+    } catch {
+      // Released meanwhile.
+    }
+    return false;
+  }
+  try {
+    // Nobody else can remove the lock now, and nobody can take it while it exists.
+    if (staleOwner(path) !== null) unlinkSync(path);
+  } finally {
+    unlinkSync(guard);
+  }
+  return true;
 }
 
 /**

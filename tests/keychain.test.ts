@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "fs";
 import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -10,6 +11,7 @@ import { getKeychain, _resetKeychainCache, _setKeychainForTests } from "../src/k
 import type { KeychainBackend, KeychainBackendId } from "../src/keychain/interface.ts";
 import { profileKey } from "../src/keychain/profile.ts";
 import { saveToken, getToken, clearToken } from "../src/auth/store.ts";
+import { withSessionLock } from "../src/auth/lock.ts";
 import * as safeWriteModule from "../src/util/safe-write.ts";
 import { setTimeout as sleep } from "timers/promises";
 
@@ -630,6 +632,38 @@ describe("session lock", () => {
     await saveToken("after.reboot.tok", inAnHour());
     expect(await getToken()).toBe("after.reboot.tok");
     expect(existsSync(lock)).toBe(false);
+  });
+
+  test("two waiters taking over the same dead lock never both hold it", async () => {
+    const lock = join(tmpHome, "auth.lock");
+    const realRead = fs.readFileSync;
+    // Another waiter runs its whole takeover right after this one's k-th
+    // look at the lock, before it acts on what it read.
+    for (const k of [1, 2, 3]) {
+      writeFileSync(lock, `${spawnSync("true").pid} dead-holder`);
+      let active = 0;
+      let most = 0;
+      const hold = async () => {
+        most = Math.max(most, ++active);
+        await sleep(50);
+        active--;
+      };
+      let reads = 0;
+      let other: Promise<void> | undefined;
+      const read = spyOn(fs, "readFileSync").mockImplementation(((...args: unknown[]) => {
+        const result = (realRead as (...a: unknown[]) => unknown)(...args);
+        if (args[0] === lock && ++reads === k) other = withSessionLock(hold);
+        return result;
+      }) as typeof fs.readFileSync);
+      try {
+        await withSessionLock(hold);
+        await other;
+      } finally {
+        read.mockRestore();
+      }
+      expect(other).toBeDefined();
+      expect(most).toBe(1);
+    }
   });
 });
 
