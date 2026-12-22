@@ -34,8 +34,9 @@ export interface KeychainBackend {
   get(): Promise<string | null>;
 
   /**
-   * Remove the stored token.  No-op if it does not exist.
-   * Never throws.
+   * Remove the stored token.  Resolves when it is gone or was never there;
+   * rejects when removal failed (permission, timeout, spawn failure), so a
+   * caller never reports a logout that left the token behind.
    */
   delete(): Promise<void>;
 }

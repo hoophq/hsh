@@ -126,12 +126,21 @@ export class MacOSKeychain implements KeychainBackend {
   }
 
   async delete(): Promise<void> {
-    spawnSync("security", [
+    const result = spawnSync("security", [
       "delete-generic-password",
       "-s", this.service,
       "-a", this.account,
     ], { stdio: "pipe", timeout: TIMEOUT_MS });
-    // Ignore exit code — non-zero just means it wasn't there.
+
+    if (result.error) {
+      throw new Error(`macOS Keychain delete timed out or failed to spawn: ${result.error.message}`);
+    }
+    // 44 = errSecItemNotFound: nothing to delete.
+    if (result.status !== 0 && result.status !== 44) {
+      throw new Error(
+        `macOS Keychain delete failed (exit ${result.status}): ${result.stderr?.toString().trim()}`,
+      );
+    }
   }
 
   /**

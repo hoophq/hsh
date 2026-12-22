@@ -83,6 +83,19 @@ describe("FileKeychain", () => {
     expect(await kc.get()).toBeNull();
   });
 
+  const asRoot = process.getuid?.() === 0;
+  test.skipIf(asRoot)("delete fails loudly when the file cannot be removed", async () => {
+    const kc = new FileKeychain();
+    await kc.set("stuck");
+    chmodSync(tmpHome, 0o500);
+    try {
+      await expect(kc.delete()).rejects.toThrow(/EACCES|permission/i);
+    } finally {
+      chmodSync(tmpHome, 0o700);
+    }
+    expect(await kc.get()).toBe("stuck");
+  });
+
   test("token file is written with mode 0600", async () => {
     const kc = new FileKeychain();
     await kc.set("sensitive");
@@ -348,10 +361,13 @@ describe("auth/store via FileKeychain", () => {
 // auth/store — the session stays with the backend that saved it
 // ---------------------------------------------------------------------------
 
+const inAnHour = () => new Date(Date.now() + 3600_000).toISOString();
+
 /** In-memory backend standing in for a native keychain. */
 class MemoryKeychain implements KeychainBackend {
   readonly name = "memory";
   value: string | null = null;
+  failDelete = false;
 
   constructor(readonly id: KeychainBackendId = "libsecret") {}
 
@@ -364,13 +380,12 @@ class MemoryKeychain implements KeychainBackend {
   }
 
   async delete(): Promise<void> {
+    if (this.failDelete) throw new Error("daemon timed out");
     this.value = null;
   }
 }
 
 describe("auth/store backend switches", () => {
-  const inAnHour = () => new Date(Date.now() + 3600_000).toISOString();
-
   test("auth.json records the backend that holds the token", async () => {
     await saveToken("a.b.c", inAnHour());
     const meta = JSON.parse(readFileSync(join(tmpHome, "auth.json"), "utf-8")) as { backend?: string };
@@ -402,6 +417,34 @@ describe("auth/store backend switches", () => {
     expect(native.value).toBe("new.native.tok");
     expect(existsSync(join(tmpHome, "token"))).toBe(false);
     expect(await getToken()).toBe("new.native.tok");
+  });
+});
+
+describe("clearToken failures", () => {
+  test("a failed backend delete is reported and keeps auth.json for a retry", async () => {
+    const native = new MemoryKeychain();
+    _setKeychainForTests(native);
+    await saveToken("native.tok", inAnHour());
+
+    native.failDelete = true;
+    await expect(clearToken()).rejects.toThrow(/memory: daemon timed out/);
+    expect(existsSync(join(tmpHome, "auth.json"))).toBe(true);
+    expect(await getToken()).toBe("native.tok");
+
+    native.failDelete = false;
+    await clearToken();
+    expect(native.value).toBeNull();
+    expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
+  });
+
+  test("a legacy inline token is removed even when the backend delete fails", async () => {
+    const native = new MemoryKeychain();
+    native.failDelete = true;
+    _setKeychainForTests(native);
+    writeFileSync(join(tmpHome, "auth.json"), JSON.stringify({ token: "legacy.tok", expiresAt: inAnHour() }));
+
+    await expect(clearToken()).rejects.toThrow(/daemon timed out/);
+    expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
   });
 });
 

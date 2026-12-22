@@ -7,6 +7,7 @@ import { error, warn } from "../ui/output.ts";
 import { ExitCodes } from "../plugins/exit-codes.ts";
 import { getPublicServerInfo } from "../api/serverinfo.ts";
 import { ApiUnreachableError, formatApiError } from "../api/client.ts";
+import { debug } from "../ui/log.ts";
 import chalk from "chalk";
 
 /**
@@ -66,7 +67,13 @@ export async function ensureAuthenticated(): Promise<string> {
  * longer does.
  */
 export async function forceReauthenticate(): Promise<never> {
-  await clearToken();
+  // The gateway already declared this session dead, so a token left behind
+  // by a failed delete is useless; the user still has to log in again.
+  try {
+    await clearToken();
+  } catch (err) {
+    debug("auth", `clearing the expired session failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
   clearAllCachedCredentials();
   throw new AuthRequiredError("Hoop session expired (refresh token also expired)");
 }
@@ -140,8 +147,11 @@ export async function login(): Promise<void> {
 }
 
 export async function logout(): Promise<void> {
-  await clearToken();
-  clearAllCachedCredentials();
+  try {
+    await clearToken();
+  } finally {
+    clearAllCachedCredentials();
+  }
 }
 
 /**

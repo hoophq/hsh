@@ -44,9 +44,10 @@ export class FileKeychain implements KeychainBackend {
   }
 
   async delete(): Promise<void> {
-    const path = this.tokenPath();
-    if (existsSync(path)) {
-      try { unlinkSync(path); } catch {}
+    try {
+      unlinkSync(this.tokenPath());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
   }
 }

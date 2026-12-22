@@ -133,14 +133,39 @@ export async function saveToken(token: string, expiresAt: string, email?: string
   }
 }
 
+/**
+ * Remove the session.  Throws when a credential could not be removed, so
+ * logout never reports success while a token is still usable.  When the
+ * recorded backend fails to delete, auth.json is kept: it names the
+ * backend a retried `hsh logout` must clear.
+ */
 export async function clearToken(): Promise<void> {
-  // Remove from keychain.
-  await sessionKeychain(getAuthData()).delete();
+  const meta = getAuthData();
+  const keychain = sessionKeychain(meta);
+  const failures: string[] = [];
 
-  // Remove metadata file.
-  const path = getAuthPath();
-  if (existsSync(path)) {
-    try { unlinkSync(path); } catch {}
+  let tokenCleared = true;
+  try {
+    await keychain.delete();
+  } catch (err) {
+    tokenCleared = false;
+    failures.push(`${keychain.name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Without a recorded backend (legacy inline token) the two steps are
+  // independent: auth.json itself may hold the token.
+  if (tokenCleared || !meta?.backend) {
+    try {
+      unlinkSync(getAuthPath());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        failures.push(`auth.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`could not clear local credentials (${failures.join("; ")})`);
   }
 }
 

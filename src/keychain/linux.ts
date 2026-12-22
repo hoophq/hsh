@@ -89,12 +89,21 @@ export class LinuxKeychain implements KeychainBackend {
   }
 
   async delete(): Promise<void> {
-    spawnSync("secret-tool", [
+    const result = spawnSync("secret-tool", [
       "clear",
       ATTR_KEY, ATTR_VAL,
       PROFILE_ATTR, this.profile,
     ], { stdio: "pipe", timeout: TIMEOUT_MS });
-    // Ignore exit code — non-zero just means it wasn't there.
+
+    if (result.error) {
+      throw new Error(`libsecret delete timed out or failed to spawn: ${result.error.message}`);
+    }
+    // `secret-tool clear` exits 1 with nothing on stderr when no item
+    // matched; with an error message, the daemon failed to delete.
+    const stderr = result.stderr?.toString().trim() ?? "";
+    if (result.status !== 0 && !(result.status === 1 && stderr === "")) {
+      throw new Error(`libsecret delete failed (exit ${result.status}): ${stderr}`);
+    }
   }
 
   /**
