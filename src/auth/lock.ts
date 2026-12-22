@@ -1,16 +1,18 @@
 import { randomUUID } from "crypto";
 import { readFileSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { uptime } from "os";
 import { join } from "path";
 import { setTimeout as sleep } from "timers/promises";
 import { getHshDir } from "../config/store.ts";
 
 /**
- * How long to wait for another holder: a keychain write plus an old-backend
- * delete, each bounded by the helpers' 5 s timeout, with slack.
+ * How long to wait for another holder: a save runs up to four keychain
+ * helpers (read, write, two old-backend deletes), each bounded by a 5 s
+ * timeout, with slack.
  */
-const WAIT_MS = 15_000;
-/** A lock older than this was left by a process that died mid-update. */
-const STALE_MS = 30_000;
+const WAIT_MS = 30_000;
+/** Clock adjustments a lock's mtime may be off by when compared to boot time. */
+const BOOT_SLACK_MS = 60_000;
 const RETRY_MS = 25;
 
 /**
@@ -31,7 +33,7 @@ export async function withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
     try {
       if (readFileSync(path, "utf-8") === owner) unlinkSync(path);
     } catch {
-      // Already gone, or broken as stale by another process.
+      // Already gone.
     }
   };
   process.on("exit", release);
@@ -70,7 +72,11 @@ async function acquire(path: string, owner: string): Promise<void> {
   }
 }
 
-/** The lock's content if its holder is gone, else null. */
+/**
+ * The lock's content if its holder is gone, else null.  A live holder keeps
+ * its lock however long it takes; only a dead pid, or a lock written before
+ * this boot (its pid may now belong to another process), is stale.
+ */
 function staleOwner(path: string): string | null {
   let content: string;
   let mtimeMs: number;
@@ -80,7 +86,7 @@ function staleOwner(path: string): string | null {
   } catch {
     return null; // released meanwhile: retry the create
   }
-  if (Date.now() - mtimeMs > STALE_MS) return content;
+  if (mtimeMs < Date.now() - uptime() * 1000 - BOOT_SLACK_MS) return content;
 
   const pid = Number(content.split(" ")[0]);
   // No pid yet: the holder created the file and is about to write it.

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { runTool } from "../src/keychain/exec.ts";
@@ -11,6 +11,7 @@ import type { KeychainBackend, KeychainBackendId } from "../src/keychain/interfa
 import { profileKey } from "../src/keychain/profile.ts";
 import { saveToken, getToken, clearToken } from "../src/auth/store.ts";
 import * as safeWriteModule from "../src/util/safe-write.ts";
+import { setTimeout as sleep } from "timers/promises";
 
 /**
  * Tests for the keychain abstraction layer (RD-184).
@@ -604,6 +605,31 @@ describe("session lock", () => {
     await saveToken("after.crash.tok", inAnHour());
     expect(await getToken()).toBe("after.crash.tok");
     expect(existsSync(join(tmpHome, "auth.lock"))).toBe(false);
+  });
+
+  test("a live holder keeps its lock however long it holds it", async () => {
+    const lock = join(tmpHome, "auth.lock");
+    writeFileSync(lock, `${process.pid} slow-holder`);
+    const longAgo = new Date(Date.now() - 45_000);
+    utimesSync(lock, longAgo, longAgo);
+
+    const save = saveToken("waited.tok", inAnHour());
+    await sleep(200);
+    expect(readFileSync(lock, "utf-8")).toBe(`${process.pid} slow-holder`);
+    expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
+
+    unlinkSync(lock);
+    await save;
+    expect(await getToken()).toBe("waited.tok");
+  });
+
+  test("a lock written before this boot is taken over though its pid is alive again", async () => {
+    const lock = join(tmpHome, "auth.lock");
+    writeFileSync(lock, `${process.pid} before-reboot`);
+    utimesSync(lock, new Date(0), new Date(0));
+    await saveToken("after.reboot.tok", inAnHour());
+    expect(await getToken()).toBe("after.reboot.tok");
+    expect(existsSync(lock)).toBe(false);
   });
 });
 
