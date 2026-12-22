@@ -14,8 +14,8 @@ import { ExitCodes } from "../src/plugins/exit-codes.ts";
  * actually runs. The fake reads `EXIT_CODE` from its env and exits with
  * that. We assert the parent process exits with the SAME code.
  *
- * The plugin's path is the simple one: no api-url configured →
- * `isAuthenticated()` is false → early passthrough → fake ssh runs →
+ * The plugin's path is the simple one: no api-url configured → early
+ * passthrough → fake ssh runs →
  * its exit code is propagated. This pins the most important contract:
  * for non-Hoop targets, hsh's exit code equals the underlying tool's.
  */

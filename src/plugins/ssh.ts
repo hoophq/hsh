@@ -6,7 +6,6 @@ import {
   handleAuthRequiredAndExit,
 } from "../auth/manager.ts";
 import { getApiUrl } from "../config/store.ts";
-import { isAuthenticated } from "../auth/store.ts";
 import { createClient, ApiUnreachableError, AuthExpiredError, formatApiError } from "../api/client.ts";
 import { getCachedCredentials, cacheCredentials, clearCachedCredentials } from "../auth/sessions.ts";
 import type { Connection, SSHCredentials, CredentialsResponse } from "../api/types.ts";
@@ -141,8 +140,8 @@ async function runInner(args: string[]): Promise<void> {
     }
 
     const apiUrl = getApiUrl();
-    if (!apiUrl || !isAuthenticated()) {
-      debug("ssh", `passthrough: apiUrl=${apiUrl ?? "<unset>"} authenticated=${isAuthenticated()}`);
+    if (!apiUrl) {
+      debug("ssh", "passthrough: apiUrl=<unset>");
       return passthrough(args);
     }
 

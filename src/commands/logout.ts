@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { logout } from "../auth/manager.ts";
 import { logoutDaemon } from "./tunnel.ts";
-import { success } from "../ui/output.ts";
+import { error, success } from "../ui/output.ts";
 
 export const logoutCommand = new Command("logout")
   .description("Clear local Hoop credentials (and the tunnel daemon's, if installed)")
@@ -15,12 +15,24 @@ export const logoutCommand = new Command("logout")
   )
   .action(async (opts: { tunnel: boolean }) => {
     // Step 1: clear the CLI's own credentials + cached sessions.
-    logout();
-    success("Logged out successfully.");
+    let cleared = true;
+    try {
+      await logout();
+      success("Logged out successfully.");
+    } catch (err) {
+      cleared = false;
+      error(`Logout failed: ${err instanceof Error ? err.message : String(err)}`);
+      error("Your session may still be usable. Fix the cause and run `hsh logout` again.");
+    }
 
     // Step 2: best-effort daemon logout (clears its token + tears the
-    // tunnel down). Silently skipped if the daemon isn't present.
+    // tunnel down). Silently skipped if the daemon isn't present. Runs
+    // even when step 1 failed: the two credential stores are independent.
     if (opts.tunnel) {
       await logoutDaemon(true);
+    }
+
+    if (!cleared) {
+      process.exitCode = 1;
     }
   });

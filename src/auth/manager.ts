@@ -1,4 +1,4 @@
-import { isAuthenticated, getToken, clearToken } from "./store.ts";
+import { getToken, clearToken } from "./store.ts";
 import { clearAllCachedCredentials } from "./sessions.ts";
 import { performOAuthLogin } from "./oauth.ts";
 import { performLocalAuthLogin, reportSetupRequired } from "./local.ts";
@@ -7,6 +7,7 @@ import { error, warn } from "../ui/output.ts";
 import { ExitCodes } from "../plugins/exit-codes.ts";
 import { getPublicServerInfo } from "../api/serverinfo.ts";
 import { ApiUnreachableError, formatApiError } from "../api/client.ts";
+import { debug } from "../ui/log.ts";
 import chalk from "chalk";
 
 /**
@@ -47,11 +48,13 @@ export async function ensureAuthenticated(): Promise<string> {
     process.exit(1);
   }
 
-  if (isAuthenticated()) {
-    return getToken()!;
+  // One lookup: a second read could time out or race a logout and hand
+  // the caller null after the check passed.
+  const token = await getToken();
+  if (token === null) {
+    throw new AuthRequiredError();
   }
-
-  throw new AuthRequiredError();
+  return token;
 }
 
 /**
@@ -64,7 +67,13 @@ export async function ensureAuthenticated(): Promise<string> {
  * longer does.
  */
 export async function forceReauthenticate(): Promise<never> {
-  clearToken();
+  // The gateway already declared this session dead, so a token left behind
+  // by a failed delete is useless; the user still has to log in again.
+  try {
+    await clearToken();
+  } catch (err) {
+    debug("auth", `clearing the expired session failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
   clearAllCachedCredentials();
   throw new AuthRequiredError("Hoop session expired (refresh token also expired)");
 }
@@ -137,9 +146,12 @@ export async function login(): Promise<void> {
   process.exit(1);
 }
 
-export function logout(): void {
-  clearToken();
-  clearAllCachedCredentials();
+export async function logout(): Promise<void> {
+  try {
+    await clearToken();
+  } finally {
+    clearAllCachedCredentials();
+  }
 }
 
 /**

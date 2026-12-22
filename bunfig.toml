@@ -1,0 +1,4 @@
+[test]
+# Pins every test, and every hsh process a test spawns, to the file
+# keychain backend so no run reads or writes the developer's real keychain.
+preload = ["./tests/preload.ts"]

@@ -158,14 +158,14 @@ export async function fetchWithTimeout(
 /**
  * Hook called when the gateway returns a refreshed access token via
  * the X-New-Access-Token response header. Default behavior is to
- * persist it to auth.json (atomic write). Tests inject a stub.
+ * persist it to the OS keychain. Tests inject a stub.
  */
-export type TokenRefreshHandler = (newToken: string) => void;
+export type TokenRefreshHandler = (newToken: string) => Promise<void>;
 
-const defaultTokenRefreshHandler: TokenRefreshHandler = (newToken) => {
+const defaultTokenRefreshHandler: TokenRefreshHandler = async (newToken) => {
   // saveTokenFromJwt decodes the JWT to extract the new exp/email and
-  // writes via the same atomic-write path used by the OAuth login flow.
-  saveTokenFromJwt(newToken);
+  // persists the token to the OS keychain + writes metadata to auth.json.
+  await saveTokenFromJwt(newToken);
 };
 
 /** managed_by of a connection that mirrors a sidecar listener. */
@@ -181,6 +181,11 @@ export class HoopApiClient {
    */
   private token: string;
   private onTokenRefreshed: TokenRefreshHandler;
+  /**
+   * Rotated-token writes, chained in arrival order so an older token
+   * never lands after a newer one.  Never rejects.
+   */
+  private persisting: Promise<void> = Promise.resolve();
 
   constructor(apiUrl: string, token: string, onTokenRefreshed?: TokenRefreshHandler) {
     this.apiUrl = apiUrl.replace(/\/+$/, "");
@@ -225,14 +230,15 @@ export class HoopApiClient {
 
     debug("auth", "X-New-Access-Token received; rotating in-memory + persisting");
     this.token = trimmed;
-    try {
-      this.onTokenRefreshed(trimmed);
-    } catch (err) {
-      // Persisting failed (disk full, permission, …). The in-memory
-      // rotation still succeeded so this process keeps working;
-      // log and move on.
-      debug("auth", `failed to persist rotated token: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    // Persist in the background: the keychain helpers run as async child
+    // processes, so this response is checked and parsed meanwhile.
+    // request() still waits for the write before it settles, so a caller
+    // that exits right after cannot cut the write short.
+    this.persisting = this.persisting
+      .then(() => this.onTokenRefreshed(trimmed))
+      .catch((err) => {
+        debug("auth", `failed to persist rotated token: ${err instanceof Error ? err.message : String(err)}`);
+      });
   }
 
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -251,29 +257,33 @@ export class HoopApiClient {
     // the next handler, which may then return its own non-2xx).
     this.maybeRotateToken(response);
 
-    if (response.status === 401 || response.status === 403) {
-      // Per gateway/api/apiroutes/auth.go: a 401 reaches the client
-      // only when the silent refresh attempt itself failed (refresh
-      // token expired/revoked, IDP rejected, signature invalid).
-      // The user must re-login — there is nothing this client can do.
-      throw new AuthExpiredError();
-    }
-
-    if (!response.ok) {
-      let message = `API error: ${response.status} ${response.statusText}`;
-      try {
-        const body = (await response.json()) as { message?: string };
-        if (body.message) {
-          message = body.message;
-        }
-      } catch {
-        // ignore parse errors
+    try {
+      if (response.status === 401 || response.status === 403) {
+        // Per gateway/api/apiroutes/auth.go: a 401 reaches the client
+        // only when the silent refresh attempt itself failed (refresh
+        // token expired/revoked, IDP rejected, signature invalid).
+        // The user must re-login — there is nothing this client can do.
+        throw new AuthExpiredError();
       }
-      const err: ApiError = { message, status: response.status };
-      throw err;
-    }
 
-    return response.json() as Promise<T>;
+      if (!response.ok) {
+        let message = `API error: ${response.status} ${response.statusText}`;
+        try {
+          const body = (await response.json()) as { message?: string };
+          if (body.message) {
+            message = body.message;
+          }
+        } catch {
+          // ignore parse errors
+        }
+        const err: ApiError = { message, status: response.status };
+        throw err;
+      }
+
+      return (await response.json()) as T;
+    } finally {
+      await this.persisting;
+    }
   }
 
   /**
