@@ -160,6 +160,20 @@ describe("getKeychain auto-detector", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Native helpers' input limits — checked before any process starts
+// ---------------------------------------------------------------------------
+
+describe("native token size limits", () => {
+  test("libsecret refuses a token secret-tool would truncate", async () => {
+    await expect(new LinuxKeychain("scratch").set("a".repeat(8193))).rejects.toThrow(/too large/);
+  });
+
+  test("macOS refuses a command security -i would split", async () => {
+    await expect(new MacOSKeychain("hsh-test", "token").set("a".repeat(4096))).rejects.toThrow(/too large/);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // LinuxKeychain.isAvailable — probe against a stand-in secret-tool
 // ---------------------------------------------------------------------------
 
@@ -504,6 +518,15 @@ darwinOnly("MacOSKeychain (real keychain, scratch service)", () => {
     expect(await kc.get()).toBeNull();
   });
 
+  test("the longest command security -i reads round-trips", async () => {
+    const fixed = Buffer.byteLength(`add-generic-password -s "${scratchService}" -a "token" -U -w ""\n`);
+    const longest = "t".repeat(4095 - fixed);
+    await kc.set(longest);
+    expect(await kc.get()).toBe(longest);
+    await expect(kc.set(longest + "t")).rejects.toThrow(/too large/);
+    expect(await kc.get()).toBe(longest);
+  });
+
   test("each HSH_HOME gets its own item", async () => {
     const other = mkdtempSync(join(tmpdir(), "hsh-keychain-other-"));
     const scoped = new MacOSKeychain(`${scratchService}-scoped`);
@@ -552,6 +575,14 @@ secretServiceOnly("LinuxKeychain (real Secret Service, scratch profile)", () => 
     await kc.delete();
     await kc.delete();
     expect(await kc.get()).toBeNull();
+  });
+
+  test("the largest secret secret-tool reads round-trips; a larger one is refused", async () => {
+    const largest = "t".repeat(8192);
+    await kc.set(largest);
+    expect(await kc.get()).toBe(largest);
+    await expect(kc.set(largest + "t")).rejects.toThrow(/too large/);
+    expect(await kc.get()).toBe(largest);
   });
 
   test("each HSH_HOME gets its own item", async () => {

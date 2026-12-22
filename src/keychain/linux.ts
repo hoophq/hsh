@@ -13,6 +13,14 @@ const PROFILE_ATTR = "profile";
 const TIMEOUT_MS = 5000;
 
 /**
+ * Largest secret `secret-tool store` reads from stdin: one 8192-byte
+ * buffer (read_password_stdin in libsecret's secret-tool.c).  Past it,
+ * secret-tool prints "password is too long", stores the first 8192 bytes
+ * and still exits 0.
+ */
+const MAX_SECRET_BYTES = 8192;
+
+/**
  * Linux libsecret backend — delegates to the `secret-tool` CLI provided
  * by the `libsecret-tools` package (Debian/Ubuntu) or `libsecret` (Arch,
  * Fedora).  Requires a running Secret Service daemon (gnome-keyring or
@@ -45,6 +53,14 @@ export class LinuxKeychain implements KeychainBackend {
   }
 
   async set(value: string): Promise<void> {
+    const bytes = Buffer.byteLength(value);
+    if (bytes > MAX_SECRET_BYTES) {
+      throw new Error(
+        `libsecret: token too large to store (${bytes} bytes, secret-tool limit ${MAX_SECRET_BYTES}); ` +
+        `set HSH_KEYCHAIN_BACKEND=file to use the fallback file`,
+      );
+    }
+
     // secret-tool store reads the secret from stdin — never on the command line.
     const profile = this.profile;
     const result = spawnSync("secret-tool", [

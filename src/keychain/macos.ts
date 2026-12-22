@@ -11,6 +11,14 @@ const DEFAULT_SERVICE = "hsh";
 const TIMEOUT_MS = 5000;
 
 /**
+ * Longest line `security -i` reads, newline included: security.c reads
+ * each command with readline(buffer, MAX_LINE_LEN = 4096).  A longer line
+ * is split, and the tail runs as a second command whose exit status
+ * replaces the first one's, so a failed or truncated write can exit 0.
+ */
+const MAX_COMMAND_BYTES = 4095;
+
+/**
  * Quote a value for a `security -i` command line.
  *
  * Inside double quotes security's tokenizer honours backslash escapes:
@@ -87,6 +95,15 @@ export class MacOSKeychain implements KeychainBackend {
       "-U",
       "-w", quoteForSecurityI(value),
     ].join(" ") + "\n";
+
+    // The account (a state-directory path) and the token both count.
+    const bytes = Buffer.byteLength(command);
+    if (bytes > MAX_COMMAND_BYTES) {
+      throw new Error(
+        `macOS Keychain: token too large to store (${bytes}-byte command, ` +
+        `security -i limit ${MAX_COMMAND_BYTES}); set HSH_KEYCHAIN_BACKEND=file to use the fallback file`,
+      );
+    }
 
     const result = spawnSync("security", ["-i"], {
       input: command,
