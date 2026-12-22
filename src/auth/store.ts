@@ -4,6 +4,7 @@ import { getHshDir } from "../config/store.ts";
 import { safeWriteJson } from "../util/safe-write.ts";
 import { getKeychain, keychainById } from "../keychain/auto.ts";
 import type { KeychainBackend, KeychainBackendId } from "../keychain/interface.ts";
+import { withSessionLock } from "./lock.ts";
 
 /**
  * Token metadata persisted to auth.json.
@@ -52,38 +53,31 @@ function sessionKeychain(meta: AuthData | null): KeychainBackend {
   }
 }
 
-export function getAuthData(): AuthData | null {
+/** auth.json as stored, including a legacy inline token. */
+function readAuthFile(): LegacyAuthData | null {
   const path = getAuthPath();
   if (!existsSync(path)) {
     return null;
   }
   try {
-    const raw = readFileSync(path, "utf-8");
-    const parsed = JSON.parse(raw) as LegacyAuthData;
-    // Strip the legacy token field from the in-memory view.
-    const { token: _ignored, ...rest } = parsed;
-    return rest;
+    return JSON.parse(readFileSync(path, "utf-8")) as LegacyAuthData;
   } catch {
     return null;
   }
 }
 
-export async function getToken(): Promise<string | null> {
-  // First, check whether we even have metadata (fast path: no auth.json → not logged in).
-  const path = getAuthPath();
-  if (!existsSync(path)) {
-    // But also check the keychain — a migrate-in-progress or partial state
-    // could leave a token without metadata.  Treat as "not authenticated".
-    return null;
-  }
+export function getAuthData(): AuthData | null {
+  const parsed = readAuthFile();
+  if (!parsed) return null;
+  // Strip the legacy token field from the in-memory view.
+  const { token: _ignored, ...rest } = parsed;
+  return rest;
+}
 
-  let meta: LegacyAuthData;
-  try {
-    const raw = readFileSync(path, "utf-8");
-    meta = JSON.parse(raw) as LegacyAuthData;
-  } catch {
-    return null;
-  }
+export async function getToken(): Promise<string | null> {
+  // No auth.json → not logged in, even if a keychain still holds a token.
+  let meta = readAuthFile();
+  if (!meta) return null;
 
   // --- Legacy migration path ---
   // If auth.json still carries the token (written by hsh < 0.3), try to
@@ -93,14 +87,17 @@ export async function getToken(): Promise<string | null> {
   // directly so the user is never locked out — the migration will be retried
   // on the next invocation.
   if (meta.token) {
-    const migrated = await migrateFromLegacy(meta);
+    const migrated = await migrateFromLegacy();
     if (!migrated) {
       // Migration failed — return the legacy token directly to keep the
       // user authenticated.  Expiry check still applies.
       if (isTokenExpired(meta)) return null;
       return meta.token;
     }
-    // Migration succeeded; fall through to the keychain read below.
+    // Re-read: the migration rewrote auth.json, or a logout that held the
+    // lock first removed it.
+    meta = getAuthData();
+    if (!meta) return null;
   }
 
   if (isTokenExpired(meta)) {
@@ -110,27 +107,34 @@ export async function getToken(): Promise<string | null> {
   return sessionKeychain(meta).get();
 }
 
+/**
+ * Store a session: the token in the selected backend, the metadata in
+ * auth.json.  Holds the session lock so concurrent saves cannot pair one
+ * save's token with another's expiry.
+ */
 export async function saveToken(token: string, expiresAt: string, email?: string): Promise<void> {
-  const previous = sessionKeychain(getAuthData());
-  const keychain = getKeychain();
-  await keychain.set(token);
+  await withSessionLock(async () => {
+    const previous = sessionKeychain(getAuthData());
+    const keychain = getKeychain();
+    await keychain.set(token);
 
-  // Persist only the non-sensitive metadata to auth.json.
-  const data: AuthData = { expiresAt, ...(email ? { email } : {}), backend: keychain.id };
-  safeWriteJson(getAuthPath(), data, { mode: 0o600 });
+    // Persist only the non-sensitive metadata to auth.json.
+    const data: AuthData = { expiresAt, ...(email ? { email } : {}), backend: keychain.id };
+    safeWriteJson(getAuthPath(), data, { mode: 0o600 });
 
-  // The backend changed since the last save: the old token must not stay
-  // behind where nothing points at it anymore.
-  if (previous.id !== keychain.id) {
-    try {
-      await previous.delete();
-    } catch (err) {
-      console.error(
-        `[hsh] Could not remove the previous token from ${previous.name}: ` +
-        (err instanceof Error ? err.message : String(err)),
-      );
+    // The backend changed since the last save: the old token must not stay
+    // behind where nothing points at it anymore.
+    if (previous.id !== keychain.id) {
+      try {
+        await previous.delete();
+      } catch (err) {
+        console.error(
+          `[hsh] Could not remove the previous token from ${previous.name}: ` +
+          (err instanceof Error ? err.message : String(err)),
+        );
+      }
     }
-  }
+  });
 }
 
 /**
@@ -140,33 +144,35 @@ export async function saveToken(token: string, expiresAt: string, email?: string
  * backend a retried `hsh logout` must clear.
  */
 export async function clearToken(): Promise<void> {
-  const meta = getAuthData();
-  const keychain = sessionKeychain(meta);
-  const failures: string[] = [];
+  await withSessionLock(async () => {
+    const meta = getAuthData();
+    const keychain = sessionKeychain(meta);
+    const failures: string[] = [];
 
-  let tokenCleared = true;
-  try {
-    await keychain.delete();
-  } catch (err) {
-    tokenCleared = false;
-    failures.push(`${keychain.name}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  // Without a recorded backend (legacy inline token) the two steps are
-  // independent: auth.json itself may hold the token.
-  if (tokenCleared || !meta?.backend) {
+    let tokenCleared = true;
     try {
-      unlinkSync(getAuthPath());
+      await keychain.delete();
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        failures.push(`auth.json: ${err instanceof Error ? err.message : String(err)}`);
+      tokenCleared = false;
+      failures.push(`${keychain.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // Without a recorded backend (legacy inline token) the two steps are
+    // independent: auth.json itself may hold the token.
+    if (tokenCleared || !meta?.backend) {
+      try {
+        unlinkSync(getAuthPath());
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          failures.push(`auth.json: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
-  }
 
-  if (failures.length > 0) {
-    throw new Error(`could not clear local credentials (${failures.join("; ")})`);
-  }
+    if (failures.length > 0) {
+      throw new Error(`could not clear local credentials (${failures.join("; ")})`);
+    }
+  });
 }
 
 export async function isAuthenticated(): Promise<boolean> {
@@ -219,17 +225,23 @@ export async function saveTokenFromJwt(token: string): Promise<void> {
  *
  * Called automatically by getToken() when it detects the old format.
  */
-async function migrateFromLegacy(legacy: LegacyAuthData): Promise<boolean> {
-  if (!legacy.token) return true;
+async function migrateFromLegacy(): Promise<boolean> {
   try {
-    const keychain = getKeychain();
-    await keychain.set(legacy.token);
-    const { token: _dropped, ...meta } = legacy;
-    safeWriteJson(getAuthPath(), { ...meta, backend: keychain.id }, { mode: 0o600 });
+    await withSessionLock(async () => {
+      // Re-read under the lock: another process may have migrated the
+      // token or logged out since getToken() read auth.json.
+      const legacy = readAuthFile();
+      if (!legacy?.token) return;
+      const keychain = getKeychain();
+      await keychain.set(legacy.token);
+      const { token: _dropped, ...meta } = legacy;
+      safeWriteJson(getAuthPath(), { ...meta, backend: keychain.id }, { mode: 0o600 });
+    });
     return true;
   } catch {
-    // Keychain unavailable or write failed — leave auth.json intact.
-    // Caller will use the legacy inline token for this session.
+    // Keychain unavailable, write failed or lock timed out — leave
+    // auth.json intact.  Caller will use the legacy inline token for
+    // this session.
     return false;
   }
 }

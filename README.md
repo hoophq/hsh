@@ -234,8 +234,9 @@ All configuration lives in `~/.hsh/`:
 | File | Purpose |
 |---|---|
 | `~/.hsh/config.json` | API URL and settings |
-| `~/.hsh/auth.json` | Session metadata: expiry, email (permissions: `600`) |
+| `~/.hsh/auth.json` | Session metadata: expiry, email, token backend (permissions: `600`) |
 | `~/.hsh/token` | Token fallback file, only when no OS keychain is available (permissions: `600`) |
+| `~/.hsh/auth.lock` | Exists only while hsh saves or clears the session, so concurrent hsh processes take turns |
 
 ### Token storage
 

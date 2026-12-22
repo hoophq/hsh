@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, existsSync, readFileSync, statSync, writeFileSync, chmodSync, symlinkSync, unlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { setTimeout as sleep } from "timers/promises";
+import { spawnSync } from "child_process";
 import { FileKeychain } from "../src/keychain/file.ts";
 import { LinuxKeychain } from "../src/keychain/linux.ts";
 import { getKeychain, _resetKeychainCache, _setKeychainForTests } from "../src/keychain/auto.ts";
@@ -382,11 +384,14 @@ class MemoryKeychain implements KeychainBackend {
   readonly name = "memory";
   value: string | null = null;
   failDelete = false;
+  /** Values whose set() stores at once but resolves only after 50 ms. */
+  slow = new Set<string>();
 
   constructor(readonly id: KeychainBackendId = "libsecret") {}
 
   async set(value: string): Promise<void> {
     this.value = value;
+    if (this.slow.has(value)) await sleep(50);
   }
 
   async get(): Promise<string | null> {
@@ -459,6 +464,49 @@ describe("clearToken failures", () => {
 
     await expect(clearToken()).rejects.toThrow(/daemon timed out/);
     expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
+  });
+});
+
+describe("session lock", () => {
+  test("concurrent saves leave a token beside its own expiry", async () => {
+    const native = new MemoryKeychain();
+    native.slow.add("first.tok");
+    _setKeychainForTests(native);
+    const expiry: Record<string, string> = {
+      "first.tok": new Date(Date.now() + 3600_000).toISOString(),
+      "second.tok": new Date(Date.now() + 7200_000).toISOString(),
+    };
+
+    // Unlocked, the second save would finish while the first waits on its
+    // keychain write, and the first would then write its expiry last.
+    await Promise.all([
+      saveToken("first.tok", expiry["first.tok"]),
+      saveToken("second.tok", expiry["second.tok"]),
+    ]);
+
+    const meta = JSON.parse(readFileSync(join(tmpHome, "auth.json"), "utf-8")) as { expiresAt: string };
+    expect(meta.expiresAt).toBe(expiry[native.value!]);
+  });
+
+  test("a migration racing a logout cannot bring the session back", async () => {
+    const native = new MemoryKeychain();
+    native.slow.add("legacy.tok");
+    _setKeychainForTests(native);
+    writeFileSync(join(tmpHome, "auth.json"), JSON.stringify({ token: "legacy.tok", expiresAt: inAnHour() }));
+
+    await Promise.all([getToken(), clearToken()]);
+
+    expect(existsSync(join(tmpHome, "auth.json"))).toBe(false);
+    expect(native.value).toBeNull();
+    expect(await getToken()).toBeNull();
+  });
+
+  test("a lock left by a dead process is taken over, and released after use", async () => {
+    const dead = spawnSync("true").pid;
+    writeFileSync(join(tmpHome, "auth.lock"), `${dead} leftover`);
+    await saveToken("after.crash.tok", inAnHour());
+    expect(await getToken()).toBe("after.crash.tok");
+    expect(existsSync(join(tmpHome, "auth.lock"))).toBe(false);
   });
 });
 
